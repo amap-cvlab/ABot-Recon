@@ -172,7 +172,11 @@ if RoPE2D is None:
                     f"RoPE2D (PyTorch fallback): positions length {positions.shape[1]} != "
                     f"token seq {tokens.shape[2]} — usually wrong xpos after checkpoint/reshape."
                 )
-            cos, sin = self.get_cos_sin(D, int(positions.max())+1, tokens.device, tokens.dtype)
+            # A host read of positions.max() is illegal during graph capture.
+            length = getattr(self, "_graph_grid_length", None)
+            if length is None:
+                length = int(positions.max()) + 1
+            cos, sin = self.get_cos_sin(D, length, tokens.device, tokens.dtype)
             # split features into two along the feature dimension, and apply rope1d on each half
             y, x = tokens.chunk(2, dim=-1)
             y = self.apply_rope1d(y, positions[:,:,0], cos, sin)

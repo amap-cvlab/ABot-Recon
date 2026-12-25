@@ -77,3 +77,43 @@ def test_real_checkpoint_runs_dense_confidence_inference(backend):
     torch.testing.assert_close(sparse.confidence, result.confidence[[0, 2]], rtol=1e-6, atol=1e-7)
     sparse_values = (sparse.camera_poses, sparse.local_points, sparse.world_points, sparse.confidence)
     assert all(torch.isfinite(value).all() for value in sparse_values)
+
+
+@pytest.mark.skipif(not CHECKPOINT or not IMAGE_DIR, reason="set checkpoint and image directory")
+def test_graph_and_cpu_outputs(monkeypatch):
+    from abot_recon.modeling.pi3.models.layers.pos_embed import RoPE2D
+
+    if not hasattr(RoPE2D, "get_cos_sin"):
+        pytest.skip("run with ABOT_RECON_ROPE2D_BACKEND=torch")
+    paths = sorted(Path(IMAGE_DIR).glob("*.color.png"))[:37]
+    if not paths:
+        paths = sorted(p for p in Path(IMAGE_DIR).iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)[:37]
+    if len(paths) < 37:
+        pytest.skip("need 37 images to exercise two full page rotations")
+    model = ABotRecon.from_pretrained(
+        Path(CHECKPOINT), attention_backend="paged", loop_closure=False,
+        use_cuda_graph=False, async_cpu_outputs=False,
+    ).model
+    replay = torch.cuda.CUDAGraph.replay
+    calls = 0
+
+    def counted(graph):
+        nonlocal calls
+        calls += 1
+        return replay(graph)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", counted)
+    for dense in (True, False):
+        kwargs = dict(output_local_points=dense, output_world_points=dense, output_confidence=dense)
+        ref = None
+        for graph, cpu in ((False, False), (False, True), (True, False), (True, True)):
+            model.config = model.config.override(use_cuda_graph=graph, async_cpu_outputs=cpu)
+            calls = 0
+            out = model.infer_paths(paths, **kwargs)
+            assert calls == (len(paths) - 12 if graph else 0)
+            if ref is None:
+                ref = out
+            assert out.keys() == ref.keys()
+            for key, expected in ref.items():
+                if torch.is_tensor(expected):
+                    torch.testing.assert_close(out[key], expected, rtol=0, atol=0)

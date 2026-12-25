@@ -34,6 +34,7 @@ from abot_recon.modeling.streaming.kv_state import (
 )
 from abot_recon.modeling.streaming.core.cache_utils import detach_carry
 from abot_recon.modeling.streaming.core.chunk_attention import kv_carry_fingerprint_for_bias_cache
+from abot_recon.modeling.streaming.cpu_outputs import AsyncCPUOutputs
 
 
 def _log_pi3_streaming_attn_mode(
@@ -1267,6 +1268,67 @@ class ABotReconNetwork(Pi3):
                 stacked[k] = torch.cat(vals, dim=1)
         return self._attach_camera_state_output(stacked, camera_state_chunks)
 
+    def _capture_paged_step(self, frame, camera_state, camera_only):
+        """Capture one steady-state step. Its buffers live for this sequence only."""
+        from abot_recon.modeling.pi3.models.layers.pos_embed import RoPE2D
+
+        m = self._paged_manager
+        # Reuse the FlashInfer plan from the last prefix frame. If the installed
+        # wrapper does not expose the live page table, keep the eager path.
+        ids = getattr(m.prefill_wrapper, "_paged_kv_indices_buf", None)
+        if (
+            not hasattr(RoPE2D, "get_cos_sin")
+            or not torch.is_tensor(ids)
+            or ids.shape != (m.W,)
+            or ids.device != frame.device
+        ):
+            return None
+        order = m.build_visible_page_table(0)
+        tables = torch.tensor(
+            [order[j:] + order[:j] for j in range(m.W)], device=frame.device, dtype=ids.dtype
+        )
+        image = torch.empty_like(frame)
+        state = {k: v.clone() for k, v in camera_state.items()}
+        h, w = (size // self.patch_size for size in frame.shape[-2:])
+
+        def positions(t):
+            return self.rope3d_embed(
+                1, h, w, self.patch_start_idx, frame.device, f_start=t, f_end=t + 1
+            )
+
+        freqs = positions(m.W).clone()
+        page = torch.empty(1, dtype=torch.long, device=frame.device)
+        forward = self._forward_frame_camera_only if camera_only else self._forward_frame_paged
+        ropes = [module for module in self.modules() if isinstance(module, RoPE2D)]
+        graph = torch.cuda.CUDAGraph()
+        try:
+            m._graph_inputs = (freqs, page)
+            for rope in ropes:
+                rope._graph_grid_length = max(h, w) + 1
+            # PyTorch's default capture stream can belong to another GPU.
+            stream = torch.cuda.Stream(device=frame.device)
+            with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                pred = forward(image, frame_idx=m.W, ref_hidden=None, camera_state=state)
+                for key, value in state.items():
+                    value.copy_(pred["camera_state"][key])
+        finally:
+            del m._graph_inputs
+            for rope in ropes:
+                del rope._graph_grid_length
+
+        # Keep the input state allocations alive across all replays.
+        pred["camera_state"] = state
+
+        def replay(x, t):
+            image.copy_(x)
+            freqs.copy_(positions(t))
+            ids.copy_(tables[(t + 1) % m.W])
+            page.copy_(ids[-1:])
+            graph.replay()
+            return pred
+
+        return replay
+
     @torch.inference_mode()
     def inference_stream_iter(
         self,
@@ -1276,12 +1338,16 @@ class ABotReconNetwork(Pi3):
         causal_global_attn: Optional[bool] = None,
         output_keys: Optional[Iterable[str]] = None,
         dense_output_indices: Optional[Iterable[int]] = None,
+        output_sink: Optional[AsyncCPUOutputs] = None,
+        use_cuda_graph: bool = False,
     ) -> Dict[str, Any]:
         """Streaming inference over already-loaded single-frame tensors.
 
         Each item must be ``[B,1,3,H,W]``. This avoids staging the full image
         sequence on CPU/GPU before inference. Only ``infer_mode=stream`` is
         supported because ``full`` mode requires the complete tensor.
+        An optional CPU sink owns the filtered outputs. Recurrent state stays
+        on the original device. Without a sink the return contract is unchanged.
         """
         mode = str(getattr(self, "infer_mode", "full")).lower()
         if mode != "stream":
@@ -1315,7 +1381,12 @@ class ABotReconNetwork(Pi3):
                 and (dense_indices is None or k not in dense_keys or frame_index in dense_indices)
             }
 
-        def stack_preds(preds: List[Dict[str, Any]]) -> Dict[str, Any]:
+        preds: List[Dict[str, Any]] = []
+        save = preds.append if output_sink is None else output_sink.append
+
+        def stack_preds() -> Dict[str, Any]:
+            if output_sink is not None:
+                return output_sink.finish()
             if not preds:
                 raise ValueError("no predictions were collected; check output_keys")
             stacked: Dict[str, Any] = {}
@@ -1336,9 +1407,21 @@ class ABotReconNetwork(Pi3):
             if B != 1:
                 raise ValueError(f"paged inference_stream_iter requires B=1, got {B}")
             self._ensure_paged_manager(H=H_img, W=W_img, dtype=first.dtype, device=first.device)
+            m = self._paged_manager
+            capture = (
+                use_cuda_graph
+                and first.is_cuda
+                and first.dtype == torch.bfloat16
+                and (H_img, W_img) == (280, 504)
+                and m.W == 12
+                and not (m.ka or m.n_summary or m.force_fp32 or collect_camera_state)
+                and dense_indices is None
+                and not self.use_global_points
+                and self.rope3d_embed is not None
+            )
+            replay = None
             ref_h: Optional[torch.Tensor] = None
             camera_state: Optional[Dict[str, torch.Tensor]] = None
-            preds: List[Dict[str, Any]] = []
             camera_state_chunks: List[Optional[Dict[str, torch.Tensor]]] = []
             for t, frame in enumerate(
                 tqdm(
@@ -1353,7 +1436,12 @@ class ABotReconNetwork(Pi3):
                 frame_camera_only = camera_only or (
                     dense_indices is not None and t not in dense_indices
                 )
-                if frame_camera_only:
+                if capture and t == m.W and camera_state is not None:
+                    with torch.cuda.device(frame.device):
+                        replay = self._capture_paged_step(frame, camera_state, camera_only)
+                if replay is not None:
+                    pred = replay(frame, t)
+                elif frame_camera_only:
                     pred = self._forward_frame_camera_only(
                         frame,
                         frame_idx=t,
@@ -1372,14 +1460,12 @@ class ABotReconNetwork(Pi3):
                     camera_state_chunks.append(
                         self._camera_state_output_slice(pred, frame.shape[1])
                     )
-                preds.append(
-                    keep_pred(
-                        pred,
-                        skip_state=("ref_hidden", "camera_state"),
-                        frame_index=t,
-                    )
-                )
-            out = stack_preds(preds)
+                kept = keep_pred(pred, skip_state=("ref_hidden", "camera_state"), frame_index=t)
+                if replay is not None and output_sink is None:
+                    # Replay overwrites its outputs. The async sink already snapshots them.
+                    kept = {k: v.clone() if v is not None else None for k, v in kept.items()}
+                save(kept)
+            out = stack_preds()
             return (
                 self._attach_camera_state_output(out, camera_state_chunks)
                 if collect_camera_state
@@ -1392,7 +1478,6 @@ class ABotReconNetwork(Pi3):
         carry: Optional[List[Optional[Tuple]]] = None
         ref_h: Optional[torch.Tensor] = None
         camera_state: Optional[Dict[str, torch.Tensor]] = None
-        preds: List[Dict[str, Any]] = []
         camera_state_chunks: List[Optional[Dict[str, torch.Tensor]]] = []
         for frame_index, frame in enumerate(
             tqdm(
@@ -1436,14 +1521,14 @@ class ABotReconNetwork(Pi3):
             camera_state = pred.get("camera_state", camera_state)
             if collect_camera_state:
                 camera_state_chunks.append(self._camera_state_output_slice(pred, frame.shape[1]))
-            preds.append(
+            save(
                 keep_pred(
                     pred,
                     skip_state=("past_key_values", "ref_hidden", "camera_state"),
                     frame_index=frame_index,
                 )
             )
-        out = stack_preds(preds)
+        out = stack_preds()
         return (
             self._attach_camera_state_output(out, camera_state_chunks)
             if collect_camera_state

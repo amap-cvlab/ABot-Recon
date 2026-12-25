@@ -25,6 +25,8 @@ class InferenceConfig:
     loop_salad_checkpoint: Path = Path("checkpoints/loop/dino_salad.ckpt")
     loop_dino_checkpoint: Path = Path("checkpoints/loop/dinov2_vitb14_pretrain.pth")
     loop_output_dir: Path = Path("outputs/loop")
+    use_cuda_graph: bool = True
+    async_cpu_outputs: bool = True
 
     def __post_init__(self) -> None:
         if self.amp_dtype not in {"fp32", "fp16", "bf16"}:

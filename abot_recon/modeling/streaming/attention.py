@@ -159,6 +159,7 @@ class StreamingFlashAttention(ChunkFlashAttentionRope):
         k = self.k_norm(k).to(v.dtype)
 
         # ── RoPE: applied PER FRAME at append time; Q at current frame ──────
+        graph_inputs = getattr(manager, "_graph_inputs", None)
         enc = self.global_pos_encoding
         if enc == "pi3_2d":
             if self.rope is not None:
@@ -172,7 +173,7 @@ class StreamingFlashAttention(ChunkFlashAttentionRope):
             H_img, W_img = int(image_hw[0]), int(image_hw[1])
             patch = 14
             pph, ppw = H_img // patch, W_img // patch
-            freqs_g = self.rope3d_embed(
+            freqs_g = graph_inputs[0] if graph_inputs is not None else self.rope3d_embed(
                 1, pph, ppw, patch_start_idx, q.device,
                 f_start=int(frame_idx), f_end=int(frame_idx) + 1,
             )
@@ -194,8 +195,16 @@ class StreamingFlashAttention(ChunkFlashAttentionRope):
         v_nhd = v.squeeze(0).transpose(0, 1).contiguous()
 
         # Store POST q_norm/k_norm/RoPE K,V and run paged attention
-        manager.append_frame(layer_idx, k_nhd, v_nhd)
-        out_nhd = manager.compute_attention(layer_idx, q_nhd)  # [tpf, H, D]
+        if graph_inputs is None:
+            manager.append_frame(layer_idx, k_nhd, v_nhd)
+            out_nhd = manager.compute_attention(layer_idx, q_nhd)
+        else:
+            # The full-window plan stays fixed. Only the physical page IDs rotate.
+            cache = manager.kv_caches[layer_idx]
+            page = graph_inputs[1]
+            cache[:, 0].index_copy_(0, page, k_nhd.unsqueeze(0))
+            cache[:, 1].index_copy_(0, page, v_nhd.unsqueeze(0))
+            out_nhd = manager.prefill_wrapper.run(q=q_nhd, paged_kv_cache=cache)
 
         # NHD [tpf, H, D] → flatten heads → [1, tpf, H*D] → proj
         out = out_nhd.reshape(1, tpf, num_heads * head_dim)

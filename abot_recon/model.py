@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -9,6 +10,7 @@ import torch
 from .checkpoint import checkpoint_has_prefix, load_model_checkpoint
 from .config import InferenceConfig
 from .preprocessing import iter_preprocessed
+from .modeling.streaming.cpu_outputs import AsyncCPUOutputs
 
 
 RELATIVE_CAMERA_HEAD = {
@@ -147,7 +149,15 @@ class ReleasedABotReconModel(torch.nn.Module):
         output_confidence: bool,
         dense_output_indices: list[int] | None = None,
         image_observer: Callable[[torch.Tensor], None] | None = None,
+        async_cpu_outputs: bool | None = None,
     ) -> dict[str, torch.Tensor]:
+        """Return CPU results. On CUDA, overlap bounded D2H copies with inference.
+
+        A per-call async_cpu_outputs override takes precedence over the config.
+        The complete returned sequence still occupies ordinary host memory.
+        """
+        if async_cpu_outputs is None:
+            async_cpu_outputs = self.config.async_cpu_outputs
         self.reset()
         self._image_observer = image_observer
         output_keys = ["camera_poses"]
@@ -162,7 +172,11 @@ class ReleasedABotReconModel(torch.nn.Module):
         )
         device_type = "cuda" if self.device_name.startswith("cuda") else "cpu"
         try:
-            with torch.autocast(
+            sink = (
+                AsyncCPUOutputs(len(paths), dense_output_indices)
+                if async_cpu_outputs and device_type == "cuda" else nullcontext()
+            )
+            with sink as outputs, torch.autocast(
                 device_type=device_type,
                 dtype=self.compute_dtype,
                 enabled=autocast_enabled,
@@ -172,6 +186,8 @@ class ReleasedABotReconModel(torch.nn.Module):
                     num_frames=len(paths),
                     output_keys=output_keys,
                     dense_output_indices=dense_output_indices,
+                    output_sink=outputs,
+                    use_cuda_graph=self.config.use_cuda_graph,
                 )
         finally:
             self._image_observer = None
