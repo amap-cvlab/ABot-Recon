@@ -26,6 +26,7 @@
 
 ## 📣 News
 
+- **2026-12-25** 🚀 ABot-Recon now supports **CUDA Graph acceleration and asynchronous CPU offloading**! CUDA Graphs boost streaming inference speed to **31 FPS on an A100 and 52 FPS on an H100** while preserving identical inference results. Asynchronous CPU offloading resolves the issue of inference outputs accumulating in GPU memory. Both optimizations are enabled by default.
 - **2026-12-03:** We have open-sourced **Stable3R**, an earlier exploratory academic work prior to ABot-Recon (Online). Stable3R focuses on addressing reference stability in streaming reconstruction and has been accepted to **NeurIPS 2026**! It is better suited for reconstruction in bounded spaces, while ABot-Recon targets long-range extrapolation. For more information, see the [project page](https://venite-xjc.github.io/Stable3R-page/) and the [code repository](https://github.com/venite-xjc/Stable3R).
 - **2026-10-14:** We have added visualization scripts for rendering inference results into point-cloud videos and bird's-eye views of camera trajectories and point clouds. See the [`visualization`](visualization/) folder for usage and configuration.
 - **2026-09-25:** Fine-tuning code is now on the [`train`](https://github.com/amap-cvlab/ABot-Recon/tree/train) branch, with 18 data sources, mixing/EMA/validation/resume, and example configs. See the branch [README](https://github.com/amap-cvlab/ABot-Recon/blob/train/README.md) to get started.
